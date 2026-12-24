@@ -1,0 +1,104 @@
+name: Build Fasto4 APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y debootstrap qemu-user-static binfmt-support xz-utils cmake gcc-aarch64-linux-gnu
+
+      - name: Build ARM64 Runtime
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          mkdir -p runtime_build/rootfs assets dl_wine dl_proot
+
+          sudo debootstrap --arch=arm64 --variant=minbase --components=main,universe jammy runtime_build/rootfs
+          sudo chroot runtime_build/rootfs /bin/bash -c "
+            apt-get update &&
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              xvfb xauth ca-certificates libfreetype6 libfontconfig1 \
+              libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 libxinerama1 libxfixes3 \
+              libgl1 libgl1-mesa-dri libvulkan1 &&
+            apt-get clean && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/locale/*
+          "
+          DRI_DIR="runtime_build/rootfs/usr/lib/aarch64-linux-gnu/dri"
+          if [ -f "$DRI_DIR/swrast_dri.so" ]; then
+            sudo cp -L "$DRI_DIR/swrast_dri.so" /tmp/swrast_dri.so
+            sudo rm -rf "$DRI_DIR"/*
+            sudo mv /tmp/swrast_dri.so "$DRI_DIR/swrast_dri.so"
+          fi
+          sudo rm -rf runtime_build/rootfs/dev/*
+          sudo mkdir -p runtime_build/rootfs/dev/shm runtime_build/rootfs/opt/wine runtime_build/rootfs/usr/local/bin
+
+          gh repo clone ptitSeb/box64 box64_src -- --depth=1
+          cmake -S box64_src -B box64_build \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DARM_DYNAREC=ON \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build box64_build -j$(nproc)
+          aarch64-linux-gnu-strip box64_build/box64
+          sudo cp box64_build/box64 runtime_build/rootfs/usr/local/bin/box64
+          sudo chmod +x runtime_build/rootfs/usr/local/bin/box64
+
+          gh release download -R Kron4ek/Wine-Builds -p "wine-*-amd64-wow64.tar.xz" -D dl_wine
+          WINE_FILE=$(ls dl_wine/*.tar.xz | grep -v staging | head -n 1)
+          sudo tar -xJf "$WINE_FILE" -C runtime_build/rootfs/opt/wine --strip-components=1
+          sudo rm -rf runtime_build/rootfs/opt/wine/include runtime_build/rootfs/opt/wine/share/man
+
+          curl -fsSL -o dl_proot/p.tar.gz https://raw.githubusercontent.com/green-green-avk/build-proot-android/master/packages/proot-android-aarch64.tar.gz
+          tar -xzf dl_proot/p.tar.gz -C dl_proot
+          cp dl_proot/root/bin/proot runtime_build/proot
+          cp dl_proot/root/libexec/proot/loader dl_proot/root/libexec/proot/loader32 runtime_build/
+
+          sudo chown -R $USER:$USER runtime_build
+          GZIP=-9 tar --hard-dereference -czf assets/fasto4-runtime.tar.gz -C runtime_build .
+          sudo rm -rf runtime_build box64_src box64_build dl_wine dl_proot
+
+      - name: Setup Android SDK & NDK
+        run: |
+          SDK_DIR="/opt/android-sdk"
+          sudo mkdir -p "$SDK_DIR"
+          sudo chown -R $USER:$USER "$SDK_DIR"
+          SDKMGR=$(find /usr/local/lib/android -type f -name "sdkmanager" 2>/dev/null | head -n 1)
+          if [ -z "$SDKMGR" ]; then
+            sudo apt-get install -y sdkmanager
+            SDKMGR="sdkmanager"
+          fi
+          (yes || true) | "$SDKMGR" --sdk_root="$SDK_DIR" --licenses
+          "$SDKMGR" --sdk_root="$SDK_DIR" "platforms;android-28" "build-tools;34.0.0" "ndk;25.2.9519653"
+          echo "ANDROID_HOME=$SDK_DIR" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=$SDK_DIR/ndk/25.2.9519653" >> $GITHUB_ENV
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-apk
+        run: cargo install cargo-apk
+
+      - name: Build APK
+        env:
+          CARGO_BUILD_JOBS: 2
+        run: cargo apk build --lib
+
+      - name: Upload Fasto4 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fasto4-APK
+          path: target/**/apk/*.apk
